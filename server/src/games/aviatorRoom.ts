@@ -3,11 +3,14 @@ import { v4 as uuidv4 } from 'uuid';
 import { AviatorRound, AviatorBet } from '../types.js';
 import { ProvablyFair } from './provablyFair.js';
 import { WalletService } from '../services/walletService.js';
+import { isPostgresBackend } from '../db/database.js';
+import { PgDBService } from '../db/pgDatabase.js';
 
 export class AviatorRoom {
   private io: SocketIOServer;
   private currentRound: AviatorRound | null = null;
   private currentBets: Map<string, AviatorBet> = new Map();
+  private cashingOut: Set<string> = new Set();
   private crashHistory: number[] = [1.24, 2.15, 1.03, 5.40, 1.82, 12.50, 1.15, 3.42, 1.01, 7.80, 2.90, 1.55];
   private isRunning: boolean = false;
   private roundCounter: number = 1042;
@@ -16,42 +19,76 @@ export class AviatorRoom {
     this.io = io;
   }
 
-  public start() {
+  public async start(): Promise<void> {
     if (this.isRunning) return;
     this.isRunning = true;
-    this.initNextRound();
+
+    if (isPostgresBackend()) {
+      try {
+        const recovery = await PgDBService.recoverInterruptedAviatorRounds();
+        this.roundCounter = recovery.lastRoundNumber;
+        if (recovery.recentHistory.length > 0) {
+          this.crashHistory = recovery.recentHistory;
+        }
+        if (recovery.abortedRoundId) {
+          console.log(`♻️ Aviator recovered from restart: aborted round ${recovery.abortedRoundId}, refunded ${recovery.refundedBetsCount} active bet(s).`);
+        }
+      } catch (err: any) {
+        console.error('⚠️ Aviator startup recovery error:', err.message);
+      }
+    }
+
+    await this.initNextRound();
   }
 
-  private initNextRound() {
-    this.roundCounter++;
+  private async initNextRound(): Promise<void> {
     const serverSeed = ProvablyFair.generateServerSeed();
     const serverSeedHash = ProvablyFair.hashSeed(serverSeed);
-    const clientSeed = '0000000000000000000412e8'; // Community consensus seed
-    const crashMultiplier = ProvablyFair.calculateCrashPoint(serverSeed, clientSeed, this.roundCounter);
+    const clientSeed = '0000000000000000000412e8';
 
+    let roundId = uuidv4();
+    let roundNumber = this.roundCounter + 1;
+    let crashMultiplier = ProvablyFair.calculateCrashPoint(serverSeed, clientSeed, roundNumber);
+
+    if (isPostgresBackend()) {
+      try {
+        const created = await PgDBService.createAviatorRound({
+          serverSeed,
+          serverSeedHash,
+          clientSeed,
+          crashMultiplier,
+        });
+        roundId = created.id;
+        roundNumber = created.roundNumber;
+      } catch (err: any) {
+        console.error('⚠️ Failed to persist new Aviator round:', err.message);
+      }
+    }
+
+    this.roundCounter = roundNumber;
     this.currentBets.clear();
+    this.cashingOut.clear();
+
     this.currentRound = {
-      id: uuidv4(),
-      roundNumber: this.roundCounter,
+      id: roundId,
+      roundNumber,
       serverSeed,
       serverSeedHash,
       clientSeed,
       crashMultiplier,
       state: 'BETTING',
-      currentMultiplier: 1.00,
+      currentMultiplier: 1.0,
       flightDurationMs: 0,
       bettingCountdownSec: 5,
-      startedAt: Date.now()
+      startedAt: Date.now(),
     };
 
-    // Emit betting phase to clients
     this.io.emit('aviator_state', {
       round: this.currentRound,
       history: this.crashHistory,
-      bets: Array.from(this.currentBets.values())
+      bets: Array.from(this.currentBets.values()),
     });
 
-    // 5-second countdown
     let remaining = 5;
     const countdownInterval = setInterval(() => {
       remaining--;
@@ -62,23 +99,29 @@ export class AviatorRoom {
 
       if (remaining <= 0) {
         clearInterval(countdownInterval);
-        this.startFlight();
+        void this.startFlight();
       }
     }, 1000);
   }
 
-  private startFlight() {
+  private async startFlight(): Promise<void> {
     if (!this.currentRound) return;
     this.currentRound.state = 'FLYING';
     this.currentRound.startedAt = Date.now();
 
+    if (isPostgresBackend()) {
+      PgDBService.updateAviatorRoundState(this.currentRound.id, 'FLYING').catch((err) =>
+        console.error('⚠️ Aviator round FLYING update error:', err.message)
+      );
+    }
+
     this.io.emit('aviator_flight_start', {
       roundNumber: this.currentRound.roundNumber,
-      serverSeedHash: this.currentRound.serverSeedHash
+      serverSeedHash: this.currentRound.serverSeedHash,
     });
 
     const flightStartTime = Date.now();
-    const tickInterval = 50; // 50ms tick rate (20 updates/second)
+    const tickInterval = 50;
 
     const timer = setInterval(() => {
       if (!this.currentRound || this.currentRound.state !== 'FLYING') {
@@ -89,71 +132,77 @@ export class AviatorRoom {
       const elapsedMs = Date.now() - flightStartTime;
       const elapsedSec = elapsedMs / 1000;
 
-      // Exponential flight curve
-      const mult = 1.00 + 0.06 * Math.pow(elapsedSec, 1.4);
+      const mult = 1.0 + 0.06 * Math.pow(elapsedSec, 1.4);
       const currentMult = parseFloat(mult.toFixed(2));
       this.currentRound.currentMultiplier = currentMult;
       this.currentRound.flightDurationMs = elapsedMs;
 
-      // Check auto-cashouts
-      this.currentBets.forEach(bet => {
-        if (!bet.cashedOut && bet.autoCashout && currentMult >= bet.autoCashout) {
-          this.executeCashout(bet.id, bet.autoCashout);
+      // Auto-cashout check with in-memory re-entrancy guard
+      this.currentBets.forEach((bet) => {
+        if (!bet.cashedOut && !this.cashingOut.has(bet.id) && bet.autoCashout && currentMult >= bet.autoCashout) {
+          void this.executeCashout(bet.id, bet.autoCashout).catch((err) =>
+            console.error('⚠️ Auto-cashout error:', err.message)
+          );
         }
       });
 
-      // Broadcast multiplier tick
       this.io.emit('aviator_tick', {
         multiplier: currentMult,
-        elapsedMs
+        elapsedMs,
       });
 
-      // Crash condition
       if (currentMult >= this.currentRound.crashMultiplier) {
         clearInterval(timer);
-        this.crashFlight();
+        void this.crashFlight(elapsedMs);
       }
     }, tickInterval);
   }
 
-  private crashFlight() {
+  private async crashFlight(flightDurationMs = 0): Promise<void> {
     if (!this.currentRound) return;
     this.currentRound.state = 'CRASHED';
     this.currentRound.crashedAt = Date.now();
     const finalCrash = this.currentRound.crashMultiplier;
 
-    // Update history (keep last 20)
     this.crashHistory.unshift(finalCrash);
     if (this.crashHistory.length > 20) {
       this.crashHistory.pop();
     }
 
-    // Mark remaining bets as lost
-    this.currentBets.forEach(bet => {
+    this.currentBets.forEach((bet) => {
       if (!bet.cashedOut) {
         bet.isWon = false;
       }
     });
 
+    if (isPostgresBackend()) {
+      try {
+        await PgDBService.updateAviatorRoundState(this.currentRound.id, 'CRASHED', flightDurationMs);
+        await PgDBService.markAviatorRoundLostBets(this.currentRound.id);
+      } catch (err: any) {
+        console.error('⚠️ Aviator crash persistence error:', err.message);
+      }
+    }
+
     this.io.emit('aviator_crashed', {
       crashMultiplier: finalCrash,
       serverSeed: this.currentRound.serverSeed,
       history: this.crashHistory,
-      bets: Array.from(this.currentBets.values())
+      bets: Array.from(this.currentBets.values()),
     });
 
-    // 3 seconds pause before next round
     setTimeout(() => {
-      this.initNextRound();
+      void this.initNextRound();
     }, 3000);
   }
 
-  public placeBet(params: {
+  public async placeBet(params: {
     userId: string;
     username: string;
     stake: number;
     autoCashout?: number;
-  }): AviatorBet {
+    slot?: number;
+  }): Promise<AviatorBet> {
     if (!this.currentRound || this.currentRound.state !== 'BETTING') {
       throw new Error('Bets can only be placed during the 5-second countdown.');
     }
@@ -162,30 +211,39 @@ export class AviatorRoom {
       throw new Error('Minimum bet is 1 ETB.');
     }
 
-    // Debit stake from user's wallet
-    WalletService.debitStake(params.userId, params.stake, 'AVIATOR_BET', `Aviator Round #${this.currentRound.roundNumber}`);
-
-    const bet: AviatorBet = {
-      id: uuidv4(),
-      roundId: this.currentRound.id,
-      userId: params.userId,
-      username: params.username,
-      avatarLetter: (params.username || 'P').charAt(0).toUpperCase(),
-      stake: params.stake,
-      autoCashout: params.autoCashout,
-      payout: 0,
-      isWon: false,
-      cashedOut: false
-    };
+    let bet: AviatorBet;
+    if (isPostgresBackend()) {
+      bet = await PgDBService.placeAviatorBet({
+        roundId: this.currentRound.id,
+        roundNumber: this.currentRound.roundNumber,
+        userId: params.userId,
+        username: params.username,
+        stake: params.stake,
+        autoCashout: params.autoCashout,
+        slot: params.slot,
+      });
+    } else {
+      await WalletService.debitStake(params.userId, params.stake, 'AVIATOR_BET', `Aviator Round #${this.currentRound.roundNumber}`);
+      bet = {
+        id: uuidv4(),
+        roundId: this.currentRound.id,
+        userId: params.userId,
+        username: params.username,
+        avatarLetter: (params.username || 'P').charAt(0).toUpperCase(),
+        stake: params.stake,
+        autoCashout: params.autoCashout,
+        payout: 0,
+        isWon: false,
+        cashedOut: false,
+      };
+    }
 
     this.currentBets.set(bet.id, bet);
-
-    // Broadcast new bet to room
     this.io.emit('aviator_bet_placed', bet);
     return bet;
   }
 
-  public cancelBet(betId: string, userId?: string): AviatorBet {
+  public async cancelBet(betId: string, userId?: string): Promise<AviatorBet> {
     let bet = this.currentBets.get(betId);
     if (!bet && userId) {
       for (const b of this.currentBets.values()) {
@@ -201,19 +259,22 @@ export class AviatorRoom {
     if (this.currentRound?.state !== 'BETTING') {
       throw new Error('Bets can only be cancelled before takeoff.');
     }
+
     this.currentBets.delete(bet.id);
 
-    // Refund stake back to user's wallet
-    WalletService.creditWin(bet.userId, bet.stake, 'AVIATOR_REFUND', `Aviator Bet Cancelled Refund`);
+    if (isPostgresBackend()) {
+      await PgDBService.cancelAviatorBet(bet.id, userId);
+    } else {
+      await WalletService.creditWin(bet.userId, bet.stake, 'AVIATOR_REFUND', 'Aviator Bet Cancelled Refund');
+    }
 
     this.io.emit('aviator_bet_cancelled', { id: bet.id, userId: bet.userId });
     return bet;
   }
 
-  public executeCashout(betId: string, currentMult: number, userId?: string): AviatorBet {
+  public async executeCashout(betId: string, currentMult: number, userId?: string): Promise<AviatorBet> {
     let bet = this.currentBets.get(betId);
 
-    // If not found by betId (e.g. 'active' or missed bet ID), look up by userId
     if (!bet && userId) {
       for (const b of this.currentBets.values()) {
         if (b.userId === userId && !b.cashedOut) {
@@ -222,8 +283,6 @@ export class AviatorRoom {
         }
       }
     }
-
-    // If still not found and betId === 'active', find first uncashed bet
     if (!bet && (!betId || betId === 'active')) {
       for (const b of this.currentBets.values()) {
         if (!b.cashedOut) {
@@ -236,35 +295,45 @@ export class AviatorRoom {
     if (!bet) {
       throw new Error('Bet not found.');
     }
-
     if (bet.cashedOut) {
       return bet;
     }
-
+    if (this.cashingOut.has(bet.id)) {
+      return bet;
+    }
     if (!this.currentRound || this.currentRound.state !== 'FLYING') {
       throw new Error('Cannot cash out: round is not active.');
     }
 
-    const effectiveMult = parseFloat(Math.min(currentMult, this.currentRound.crashMultiplier).toFixed(2));
-    const payout = parseFloat((bet.stake * effectiveMult).toFixed(2));
+    this.cashingOut.add(bet.id);
+    try {
+      const effectiveMult = parseFloat(Math.min(currentMult, this.currentRound.crashMultiplier).toFixed(2));
+      const payout = parseFloat((bet.stake * effectiveMult).toFixed(2));
 
-    bet.cashedOut = true;
-    bet.cashedOutAt = effectiveMult;
-    bet.payout = payout;
-    bet.isWon = true;
+      if (isPostgresBackend()) {
+        const settled = await PgDBService.cashoutAviatorBet(bet.id, effectiveMult);
+        bet.payout = settled.payout;
+      } else {
+        await WalletService.creditWin(bet.userId, payout, 'AVIATOR_WIN', `Aviator Cashout @ ${effectiveMult}x`);
+        bet.payout = payout;
+      }
 
-    // Credit win to player's wallet
-    WalletService.creditWin(bet.userId, payout, 'AVIATOR_WIN', `Aviator Cashout @ ${effectiveMult}x`);
+      bet.cashedOut = true;
+      bet.cashedOutAt = effectiveMult;
+      bet.isWon = true;
 
-    this.io.emit('aviator_bet_cashed_out', bet);
-    return bet;
+      this.io.emit('aviator_bet_cashed_out', bet);
+      return bet;
+    } finally {
+      this.cashingOut.delete(bet.id);
+    }
   }
 
   public getState() {
     return {
       round: this.currentRound,
       history: this.crashHistory,
-      bets: Array.from(this.currentBets.values())
+      bets: Array.from(this.currentBets.values()),
     };
   }
 }

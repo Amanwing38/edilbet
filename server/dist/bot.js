@@ -1,5 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.isAdminTelegramUser = isAdminTelegramUser;
 exports.registerSocketEmitter = registerSocketEmitter;
 exports.notifyAdminNewDeposit = notifyAdminNewDeposit;
 exports.notifyAdminNewWithdrawal = notifyAdminNewWithdrawal;
@@ -19,6 +20,9 @@ const adminChatIds = new Set([
     7742644071, // @wingman6 (Active Tester)
     ...(process.env.ADMIN_CHAT_ID ? [Number(process.env.ADMIN_CHAT_ID)] : [])
 ]);
+function isAdminTelegramUser(telegramId) {
+    return typeof telegramId === 'number' && adminChatIds.has(telegramId);
+}
 function registerSocketEmitter(emitter) {
     socketEmitterCallback = emitter;
 }
@@ -142,11 +146,12 @@ function launchBot(token, initialUrl) {
                 return;
             console.log(`📥 Received /start from Telegram user: ${from.id} (@${from.username || from.first_name})`);
             const refParam = ctx.match; // e.g. ref_AFF000106
-            const { user, wallet, isNew } = userService_js_1.UserService.getOrCreateUser({
+            const { user, wallet } = await userService_js_1.UserService.getOrCreateUser({
                 telegramId: from.id,
                 username: from.username,
                 firstName: from.first_name,
-                referredBy: refParam ? String(refParam) : undefined
+                referredBy: refParam ? String(refParam) : undefined,
+                authSource: 'TELEGRAM_BOT'
             });
             const personalizedAppUrl = `${currentWebAppHttpsUrl}?tgId=${from.id}&name=${encodeURIComponent(from.first_name || 'Player')}&v=2`;
             // If user hasn't shared their phone number yet, request it
@@ -206,8 +211,8 @@ function launchBot(token, initialUrl) {
             const rawPhone = contact.phone_number;
             const cleanPhone = rawPhone.startsWith('+') ? rawPhone : `+${rawPhone}`;
             console.log(`📱 User ${from.id} shared phone number: ${cleanPhone}`);
-            const user = userService_js_1.UserService.updateUserPhone(from.id, cleanPhone);
-            const wallet = walletService_js_1.WalletService.getOrCreateWallet(user?.id || 'EB-741891');
+            const user = await userService_js_1.UserService.updateUserPhone(from.id, cleanPhone);
+            const wallet = await walletService_js_1.WalletService.getOrCreateWallet(user?.id || 'EB-741891');
             const personalizedAppUrl = `${currentWebAppHttpsUrl}?tgId=${from.id}&name=${encodeURIComponent(from.first_name || 'Player')}&v=2`;
             const inlineKeyboard = new grammy_1.InlineKeyboard()
                 .webApp('🎮 Play Games (ዕድል ቤት)', personalizedAppUrl)
@@ -234,9 +239,12 @@ function launchBot(token, initialUrl) {
                 return;
             const rawText = ctx.message.text.trim().toLowerCase();
             if (rawText === '\\admin' || rawText === 'admin' || rawText === '\\stats' || rawText === 'stats') {
-                const stats = database_js_1.DBService.getPlatformStats();
-                const pendingDeps = database_js_1.DBService.getPendingDeposits().length;
-                const pendingWds = database_js_1.DBService.getPendingWithdrawals().length;
+                if (!isAdminTelegramUser(from.id)) {
+                    return ctx.reply('⛔ Unauthorized: Admin access only.');
+                }
+                const stats = await database_js_1.DBService.getPlatformStats();
+                const pendingDeps = (await database_js_1.DBService.getPendingDeposits()).length;
+                const pendingWds = (await database_js_1.DBService.getPendingWithdrawals()).length;
                 let recentList = '';
                 if (stats.recentUsers && stats.recentUsers.length > 0) {
                     recentList = stats.recentUsers.slice(0, 5).map((u, i) => `${i + 1}. \`${u.id}\` — ${u.firstName} (@${u.username || 'N/A'})`).join('\n');
@@ -256,10 +264,11 @@ function launchBot(token, initialUrl) {
                     `🟢 **Server Status**: Online 24/7 on Render Cloud (Frankfurt)`, { parse_mode: 'Markdown' });
             }
             console.log(`📥 Received text from ${from.id}: "${ctx.message.text}"`);
-            const { user, wallet } = userService_js_1.UserService.getOrCreateUser({
+            const { user, wallet } = await userService_js_1.UserService.getOrCreateUser({
                 telegramId: from.id,
                 username: from.username,
-                firstName: from.first_name
+                firstName: from.first_name,
+                authSource: 'TELEGRAM_BOT'
             });
             const personalizedAppUrl = `${currentWebAppHttpsUrl}?tgId=${from.id}&name=${encodeURIComponent(from.first_name || 'Player')}&v=2`;
             const keyboard = new grammy_1.InlineKeyboard()
@@ -274,10 +283,11 @@ function launchBot(token, initialUrl) {
             const from = ctx.from;
             if (!from)
                 return;
-            const { user, wallet } = userService_js_1.UserService.getOrCreateUser({
+            const { user, wallet } = await userService_js_1.UserService.getOrCreateUser({
                 telegramId: from.id,
                 username: from.username,
-                firstName: from.first_name
+                firstName: from.first_name,
+                authSource: 'TELEGRAM_BOT'
             });
             await ctx.reply(`💳 **Your Edil Bet Account (${user.id}):**\n\n` +
                 `• Player: **${user.firstName}**\n` +
@@ -300,9 +310,13 @@ function launchBot(token, initialUrl) {
         });
         // /stats or /admin or /users command — Live Analytics Dashboard
         bot.command(['stats', 'admin', 'users'], async (ctx) => {
-            const stats = database_js_1.DBService.getPlatformStats();
-            const pendingDeps = database_js_1.DBService.getPendingDeposits().length;
-            const pendingWds = database_js_1.DBService.getPendingWithdrawals().length;
+            if (!isAdminTelegramUser(ctx.from?.id)) {
+                await ctx.reply('⛔ Unauthorized: Admin access only.');
+                return;
+            }
+            const stats = await database_js_1.DBService.getPlatformStats();
+            const pendingDeps = (await database_js_1.DBService.getPendingDeposits()).length;
+            const pendingWds = (await database_js_1.DBService.getPendingWithdrawals()).length;
             let recentList = '';
             if (stats.recentUsers && stats.recentUsers.length > 0) {
                 recentList = stats.recentUsers.slice(0, 5).map((u, i) => `${i + 1}. \`${u.id}\` — ${u.firstName} (@${u.username || 'N/A'})`).join('\n');
@@ -323,9 +337,13 @@ function launchBot(token, initialUrl) {
         });
         // Callback queries for instant Telegram Deposit Approval
         bot.callbackQuery(/^approve_dep:(.+)$/, async (ctx) => {
+            if (!isAdminTelegramUser(ctx.from?.id)) {
+                await ctx.answerCallbackQuery({ text: '⛔ Unauthorized: Admin access only.', show_alert: true });
+                return;
+            }
             const orderId = ctx.match[1];
             try {
-                const result = walletService_js_1.WalletService.approveDeposit(orderId, ctx.from.username || ctx.from.first_name || 'Admin');
+                const result = await walletService_js_1.WalletService.approveDeposit(orderId, ctx.from.username || ctx.from.first_name || 'Admin', ctx.from.id);
                 if (socketEmitterCallback) {
                     socketEmitterCallback(result.order.userId, result.wallet);
                 }
@@ -343,9 +361,13 @@ function launchBot(token, initialUrl) {
             }
         });
         bot.callbackQuery(/^reject_dep:(.+)$/, async (ctx) => {
+            if (!isAdminTelegramUser(ctx.from?.id)) {
+                await ctx.answerCallbackQuery({ text: '⛔ Unauthorized: Admin access only.', show_alert: true });
+                return;
+            }
             const orderId = ctx.match[1];
             try {
-                const rejected = walletService_js_1.WalletService.rejectDeposit(orderId, 'Rejected by Telegram Admin.');
+                const rejected = await walletService_js_1.WalletService.rejectDeposit(orderId, 'Rejected by Telegram Admin.', ctx.from.username || ctx.from.first_name || 'Admin', ctx.from.id);
                 await ctx.answerCallbackQuery({ text: 'Deposit rejected.' });
                 await ctx.editMessageText(`❌ **Deposit Rejected!**\n\n` +
                     `• **Order ID**: \`${rejected.orderNumber}\`\n` +
@@ -358,9 +380,13 @@ function launchBot(token, initialUrl) {
             }
         });
         bot.callbackQuery(/^paid_with:(.+)$/, async (ctx) => {
+            if (!isAdminTelegramUser(ctx.from?.id)) {
+                await ctx.answerCallbackQuery({ text: '⛔ Unauthorized: Admin access only.', show_alert: true });
+                return;
+            }
             const txId = ctx.match[1];
             try {
-                const completed = walletService_js_1.WalletService.completeWithdrawal(txId, ctx.from.username || ctx.from.first_name || 'Admin');
+                const completed = await walletService_js_1.WalletService.completeWithdrawal(txId, ctx.from.username || ctx.from.first_name || 'Admin', ctx.from.id);
                 await ctx.answerCallbackQuery({ text: '✓ Withdrawal marked as Paid!' });
                 await ctx.editMessageText(`✅ **Withdrawal Paid & Dispatched!**\n\n` +
                     `• **Order ID**: \`${completed.orderNumber}\`\n` +
@@ -375,9 +401,13 @@ function launchBot(token, initialUrl) {
             }
         });
         bot.callbackQuery(/^reject_with:(.+)$/, async (ctx) => {
+            if (!isAdminTelegramUser(ctx.from?.id)) {
+                await ctx.answerCallbackQuery({ text: '⛔ Unauthorized: Admin access only.', show_alert: true });
+                return;
+            }
             const txId = ctx.match[1];
             try {
-                const result = walletService_js_1.WalletService.rejectWithdrawal(txId, 'Rejected by Telegram Admin.');
+                const result = await walletService_js_1.WalletService.rejectWithdrawal(txId, 'Rejected by Telegram Admin.', ctx.from.username || ctx.from.first_name || 'Admin', ctx.from.id);
                 if (socketEmitterCallback) {
                     socketEmitterCallback(result.transaction.userId, result.wallet);
                 }

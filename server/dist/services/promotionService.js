@@ -3,13 +3,15 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.PromotionService = void 0;
 const uuid_1 = require("uuid");
 const walletService_js_1 = require("./walletService.js");
+const database_js_1 = require("../db/database.js");
+const pgDatabase_js_1 = require("../db/pgDatabase.js");
 class PromotionService {
     static coupons = new Map([
         ['EDIL2026', { amount: 50, maxUses: 1000, usedCount: 12 }],
         ['TELEBIRR', { amount: 25, maxUses: 500, usedCount: 45 }],
-        ['VIPBONUS', { amount: 100, maxUses: 200, usedCount: 5 }]
+        ['VIPBONUS', { amount: 100, maxUses: 200, usedCount: 5 }],
     ]);
-    static redeemedUsers = new Set(); // userId:couponCode
+    static redeemedUsers = new Set();
     static activePromotions = [
         {
             id: 'promo-1',
@@ -22,7 +24,7 @@ class PromotionService {
             bonusPercent: 10,
             timeWindow: '06:00 - 12:00',
             expiryDate: 'Until Dec 31',
-            actionText: 'Play Games'
+            actionText: 'Play Games',
         },
         {
             id: 'promo-2',
@@ -33,7 +35,7 @@ class PromotionService {
             status: 'ACTIVE',
             bonusPercent: 15,
             expiryDate: 'Ongoing',
-            actionText: 'Play Games'
+            actionText: 'Play Games',
         },
         {
             id: 'promo-3',
@@ -45,8 +47,8 @@ class PromotionService {
             minDeposit: 49,
             bonusAmount: 500,
             expiryDate: 'Until Dec 31',
-            actionText: 'Deposit'
-        }
+            actionText: 'Deposit',
+        },
     ];
     static moneyRainHistory = [
         {
@@ -66,14 +68,22 @@ class PromotionService {
                 { username: 'Fff**', maskedPhone: '251*****8287', amount: 20 },
                 { username: '@mem**', maskedPhone: '251*****4539', amount: 20 },
                 { username: 'Ayes**', maskedPhone: '251*****3157', amount: 20 },
-                { username: 'dagn**', maskedPhone: '251*****2880', amount: 20 }
-            ]
-        }
+                { username: 'dagn**', maskedPhone: '251*****2880', amount: 20 },
+            ],
+        },
     ];
-    static getPromotions() {
+    static async getPromotions() {
+        if ((0, database_js_1.isPostgresBackend)()) {
+            const rows = await pgDatabase_js_1.PgDBService.getPromotions();
+            if (rows.length > 0)
+                return rows;
+        }
         return this.activePromotions;
     }
-    static redeemCoupon(userId, code) {
+    static async redeemCoupon(userId, code) {
+        if ((0, database_js_1.isPostgresBackend)()) {
+            return pgDatabase_js_1.PgDBService.redeemCouponAtomic(userId, code);
+        }
         const upper = code.trim().toUpperCase();
         const coupon = this.coupons.get(upper);
         if (!coupon) {
@@ -88,19 +98,22 @@ class PromotionService {
         }
         coupon.usedCount++;
         this.redeemedUsers.add(key);
-        // Credit bonus to wallet
-        const wallet = walletService_js_1.WalletService.getOrCreateWallet(userId);
-        wallet.availableBalance = parseFloat((wallet.availableBalance + coupon.amount).toFixed(2));
-        wallet.updatedAt = new Date().toISOString();
+        const wallet = await walletService_js_1.WalletService.creditWin(userId, coupon.amount, 'BONUS', `Coupon ${upper}`);
         return {
             amount: coupon.amount,
-            message: `Coupon successfully redeemed! ${coupon.amount} ETB added to your wallet.`
+            message: `Coupon successfully redeemed! ${coupon.amount} ETB added to your wallet.`,
+            wallet,
         };
     }
-    static getLatestMoneyRain() {
+    static async getLatestMoneyRain() {
+        if ((0, database_js_1.isPostgresBackend)()) {
+            const latest = await pgDatabase_js_1.PgDBService.getLatestMoneyRain();
+            if (latest)
+                return latest;
+        }
         return this.moneyRainHistory[0];
     }
-    static triggerMoneyRain(totalAmount = 420, recipients = 21) {
+    static async triggerMoneyRain(totalAmount = 420, recipients = 21) {
         const amountPerRecipient = parseFloat((totalAmount / recipients).toFixed(2));
         const sampleNames = ['Besu', 'dave', 'Abdu', 'Gez', 'Esma', 'Mahi', 'zam', 'Fff', 'Ayes', 'dagn', 'Sami', 'Tedi', 'Blen'];
         const winners = Array.from({ length: recipients }, (_, i) => {
@@ -109,7 +122,7 @@ class PromotionService {
             return {
                 username: name,
                 maskedPhone: `251*****${randomDigits}`,
-                amount: amountPerRecipient
+                amount: amountPerRecipient,
             };
         });
         const drop = {
@@ -118,9 +131,14 @@ class PromotionService {
             recipientsCount: recipients,
             amountPerWinner: amountPerRecipient,
             winners,
-            timestamp: new Date().toISOString()
+            timestamp: new Date().toISOString(),
         };
-        this.moneyRainHistory.unshift(drop);
+        if ((0, database_js_1.isPostgresBackend)()) {
+            await pgDatabase_js_1.PgDBService.saveMoneyRainDrop(drop);
+        }
+        else {
+            this.moneyRainHistory.unshift(drop);
+        }
         return drop;
     }
 }

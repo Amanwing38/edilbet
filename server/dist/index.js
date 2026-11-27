@@ -18,6 +18,8 @@ const aviatorRoom_js_1 = require("./games/aviatorRoom.js");
 const promotionService_js_1 = require("./services/promotionService.js");
 const affiliateService_js_1 = require("./services/affiliateService.js");
 const database_js_1 = require("./db/database.js");
+const pgDatabase_js_1 = require("./db/pgDatabase.js");
+const pgPool_js_1 = require("./db/pgPool.js");
 const bot_js_1 = require("./bot.js");
 process.on('uncaughtException', (err) => {
     console.error('Server Uncaught Exception (recovering):', err.message);
@@ -39,25 +41,40 @@ const io = new socket_io_1.Server(server, {
 app.use((0, cors_1.default)());
 app.use(express_1.default.json());
 app.use(express_1.default.static(clientDistPath));
-// Initialize Aviator Real-time Engine
+// Initialize Aviator Real-time Engine (started after DBService.init())
 const aviatorRoom = new aviatorRoom_js_1.AviatorRoom(io);
-aviatorRoom.start();
-// Launch Telegram Bot (@EdilBet_bot) with Auto-Restart Polling
-const BOT_TOKEN = process.env.BOT_TOKEN || '9032798707:AAFHG03bFuzmievRJLCBEfq7nNJ_5dkWwfE';
-if (BOT_TOKEN) {
+// Launch Telegram Bot (@EdilBet_bot) with Auto-Restart Polling (single-instance guard)
+const BOT_TOKEN = process.env.BOT_TOKEN?.trim();
+const BOT_POLLING_ENABLED = (process.env.BOT_POLLING_ENABLED || 'true').toLowerCase() !== 'false';
+if (BOT_TOKEN && BOT_POLLING_ENABLED) {
     (0, bot_js_1.launchBot)(BOT_TOKEN, process.env.WEBAPP_URL || 'https://edilbet-tf82.onrender.com');
     (0, bot_js_1.registerSocketEmitter)((userId, wallet) => {
         io.emit('wallet_updated', { userId, wallet });
     });
 }
-else {
+else if (!BOT_TOKEN) {
     console.warn('⚠️ BOT_TOKEN is not defined in environment variables. Bot launch skipped.');
 }
-// Keep-Alive Self Ping: Keeps Render cloud server awake 24/7 without sleeping
-const KEEP_ALIVE_URL = process.env.WEBAPP_URL || process.env.RENDER_EXTERNAL_URL || 'https://edilbet-tf82.onrender.com';
-setInterval(() => {
-    fetch(`${KEEP_ALIVE_URL}/api/health`).catch(() => { });
-}, 4 * 60 * 1000);
+else {
+    console.log('ℹ️ BOT_POLLING_ENABLED=false; Telegram polling disabled on this instance.');
+}
+// Keep-Alive Self Ping: only enabled when explicitly configured
+if (process.env.ENABLE_RENDER_KEEPALIVE === 'true') {
+    const keepAliveUrls = [
+        'https://edilbet.onrender.com/api/health',
+        'https://edilbet-tf82.onrender.com/api/health'
+    ];
+    setInterval(() => {
+        keepAliveUrls.forEach((url) => {
+            fetch(url)
+                .then((res) => {
+                if (!res.ok)
+                    console.warn(`Keep-alive ping to ${url} returned ${res.status}`);
+            })
+                .catch(() => { });
+        });
+    }, 3 * 60 * 1000);
+}
 // Helper to get active user ID from request
 function getUserId(req) {
     const headerId = req.headers['x-user-id'];
@@ -68,19 +85,34 @@ function getUserId(req) {
 // ------------------------------------
 // REST API ROUTES
 // ------------------------------------
-app.get('/api/health', (req, res) => {
-    res.json({ status: 'ok', brand: 'Edil Bet (ዕድል ቤት)', time: new Date().toISOString() });
+app.get('/api/health', async (req, res) => {
+    const db = await database_js_1.DBService.checkHealth();
+    res.status(db.ok ? 200 : 503).json({
+        status: db.ok ? 'ok' : 'degraded',
+        brand: 'Edil Bet (ዕድል ቤት)',
+        db,
+        time: new Date().toISOString()
+    });
+});
+app.get('/api/health/db', async (req, res) => {
+    const db = await database_js_1.DBService.checkHealth();
+    res.status(db.ok ? 200 : 503).json({
+        status: db.ok ? 'connected' : 'disconnected',
+        ...db,
+        time: new Date().toISOString()
+    });
 });
 // User Authentication & Registration from Telegram
-app.post('/api/user/auth', (req, res) => {
+app.post('/api/user/auth', async (req, res) => {
     try {
         const { telegramId, username, firstName, referredBy } = req.body;
         const tgIdNum = Number(telegramId) || 8148611275;
-        const { user, wallet, isNew } = userService_js_1.UserService.getOrCreateUser({
+        const { user, wallet, isNew } = await userService_js_1.UserService.getOrCreateUser({
             telegramId: tgIdNum,
             username: username || 'Player',
             firstName: firstName || 'Player',
-            referredBy
+            referredBy,
+            authSource: 'TELEGRAM_MINIAPP'
         });
         res.json({ success: true, user, wallet, isNew });
     }
@@ -89,9 +121,9 @@ app.post('/api/user/auth', (req, res) => {
     }
 });
 // User & Wallet
-app.get('/api/user/me', (req, res) => {
+app.get('/api/user/me', async (req, res) => {
     const userId = getUserId(req);
-    const user = userService_js_1.UserService.getUserById(userId) || {
+    const user = (await userService_js_1.UserService.getUserById(userId)) || {
         id: userId,
         telegramId: 8148611275,
         username: 'DriveAddis',
@@ -99,13 +131,13 @@ app.get('/api/user/me', (req, res) => {
         role: 'admin',
         language: 'am'
     };
-    const wallet = walletService_js_1.WalletService.getOrCreateWallet(userId);
+    const wallet = await walletService_js_1.WalletService.getOrCreateWallet(userId);
     res.json({ user, wallet });
 });
-app.get('/api/wallet', (req, res) => {
+app.get('/api/wallet', async (req, res) => {
     const userId = getUserId(req);
-    const wallet = walletService_js_1.WalletService.getOrCreateWallet(userId);
-    const transactions = walletService_js_1.WalletService.getUserTransactions(userId);
+    const wallet = await walletService_js_1.WalletService.getOrCreateWallet(userId);
+    const transactions = await walletService_js_1.WalletService.getUserTransactions(userId);
     res.json({
         wallet,
         transactions,
@@ -121,11 +153,11 @@ app.get('/api/wallet', (req, res) => {
     });
 });
 // Deposit Orders
-app.post('/api/wallet/deposit', (req, res) => {
+app.post('/api/wallet/deposit', async (req, res) => {
     try {
         const userId = getUserId(req);
         const { amount, paymentMethod, senderPhone, username } = req.body;
-        const order = walletService_js_1.WalletService.createDepositOrder({
+        const order = await walletService_js_1.WalletService.createDepositOrder({
             userId,
             username: username || 'Player',
             amount: Number(amount),
@@ -138,24 +170,23 @@ app.post('/api/wallet/deposit', (req, res) => {
         res.status(400).json({ success: false, error: err.message });
     }
 });
-app.post('/api/wallet/deposit/confirm', (req, res) => {
+app.post('/api/wallet/deposit/confirm', async (req, res) => {
     try {
         const { orderId, referenceCode } = req.body;
-        const { order, wallet } = walletService_js_1.WalletService.submitDepositProof(orderId, referenceCode);
-        io.emit('wallet_updated', { userId: order.userId, wallet });
+        const { order, wallet } = await walletService_js_1.WalletService.submitDepositProof(orderId, referenceCode);
         (0, bot_js_1.notifyAdminNewDeposit)(order);
-        res.json({ success: true, order, wallet, message: 'Deposit verified and balance credited successfully!' });
+        res.json({ success: true, order, wallet, message: 'Deposit proof submitted! Pending admin verification.' });
     }
     catch (err) {
         res.status(400).json({ success: false, error: err.message });
     }
 });
 // Withdrawals
-app.post('/api/wallet/withdraw', (req, res) => {
+app.post('/api/wallet/withdraw', async (req, res) => {
     try {
         const userId = getUserId(req);
         const { amount, paymentMethod, phone, cbeAccount, accountHolderName, username } = req.body;
-        const result = walletService_js_1.WalletService.requestWithdrawal({
+        const result = await walletService_js_1.WalletService.requestWithdrawal({
             userId,
             username: username || 'Player',
             amount: Number(amount),
@@ -173,16 +204,16 @@ app.post('/api/wallet/withdraw', (req, res) => {
     }
 });
 // Admin Cashier Endpoints
-app.get('/api/admin/stats', (req, res) => {
-    res.json({ success: true, stats: database_js_1.DBService.getPlatformStats() });
+app.get('/api/admin/stats', async (req, res) => {
+    res.json({ success: true, stats: await database_js_1.DBService.getPlatformStats() });
 });
-app.get('/api/admin/deposits', (req, res) => {
-    const pending = walletService_js_1.WalletService.getPendingDeposits();
+app.get('/api/admin/deposits', async (req, res) => {
+    const pending = await walletService_js_1.WalletService.getPendingDeposits();
     res.json({ pending });
 });
-app.post('/api/admin/deposits/:id/approve', (req, res) => {
+app.post('/api/admin/deposits/:id/approve', async (req, res) => {
     try {
-        const result = walletService_js_1.WalletService.approveDeposit(req.params.id, 'Admin');
+        const result = await walletService_js_1.WalletService.approveDeposit(req.params.id, 'Admin');
         io.emit('wallet_updated', { userId: result.order.userId, wallet: result.wallet });
         res.json({ success: true, ...result });
     }
@@ -190,10 +221,10 @@ app.post('/api/admin/deposits/:id/approve', (req, res) => {
         res.status(400).json({ success: false, error: err.message });
     }
 });
-app.post('/api/admin/deposits/:id/reject', (req, res) => {
+app.post('/api/admin/deposits/:id/reject', async (req, res) => {
     try {
         const { reason } = req.body;
-        const rejected = walletService_js_1.WalletService.rejectDeposit(req.params.id, reason);
+        const rejected = await walletService_js_1.WalletService.rejectDeposit(req.params.id, reason, 'Admin');
         res.json({ success: true, order: rejected });
     }
     catch (err) {
@@ -201,18 +232,38 @@ app.post('/api/admin/deposits/:id/reject', (req, res) => {
     }
 });
 // Fast Keno Game
-app.post('/api/games/keno/play', (req, res) => {
+app.post('/api/games/keno/play', async (req, res) => {
     try {
         const userId = getUserId(req);
         const { pickedNumbers, stake } = req.body;
         const stakeNum = Number(stake) || 10;
-        const walletAfterDebit = walletService_js_1.WalletService.debitStake(userId, stakeNum, 'KENO_BET', `Keno Play (${pickedNumbers.length} numbers)`);
         const serverSeed = provablyFair_js_1.ProvablyFair.generateServerSeed();
-        const drawnNumbers = provablyFair_js_1.ProvablyFair.generateKenoDraw(serverSeed, 'keno-client-seed', Date.now());
+        const serverSeedHash = provablyFair_js_1.ProvablyFair.hashSeed(serverSeed);
+        const clientSeed = 'keno-client-seed';
+        const drawnNumbers = provablyFair_js_1.ProvablyFair.generateKenoDraw(serverSeed, clientSeed, Date.now());
         const evalResult = kenoEngine_js_1.KenoEngine.evaluate(pickedNumbers, drawnNumbers, stakeNum);
-        let finalWallet = walletAfterDebit;
-        if (evalResult.payout > 0) {
-            finalWallet = walletService_js_1.WalletService.creditWin(userId, evalResult.payout, 'KENO_WIN', `Keno Win (${evalResult.matchedCount} hits)`);
+        let finalWallet;
+        if ((0, database_js_1.isPostgresBackend)()) {
+            const saved = await pgDatabase_js_1.PgDBService.playKenoAtomic({
+                userId,
+                pickedNumbers,
+                drawnNumbers,
+                matchedNumbers: evalResult.matchedNumbers,
+                matchedCount: evalResult.matchedCount,
+                multiplier: evalResult.multiplier,
+                stake: stakeNum,
+                payout: evalResult.payout,
+                serverSeed,
+                serverSeedHash,
+                clientSeed
+            });
+            finalWallet = saved.wallet;
+        }
+        else {
+            finalWallet = await walletService_js_1.WalletService.debitStake(userId, stakeNum, 'KENO_BET', `Keno Play (${pickedNumbers.length} numbers)`);
+            if (evalResult.payout > 0) {
+                finalWallet = await walletService_js_1.WalletService.creditWin(userId, evalResult.payout, 'KENO_WIN', `Keno Win (${evalResult.matchedCount} hits)`);
+            }
         }
         io.emit('wallet_updated', { userId, wallet: finalWallet });
         res.json({
@@ -231,23 +282,38 @@ app.post('/api/games/keno/play', (req, res) => {
     }
 });
 // Chicken Road Mini-Game (Chicken 2 Road)
-app.post('/api/games/chicken-road/step', (req, res) => {
+app.post('/api/games/chicken-road/step', async (req, res) => {
     try {
         const userId = getUserId(req);
-        const { stepIndex, currentMultiplier, isCashingOut, stake, difficulty } = req.body;
+        const { stepIndex, currentMultiplier, isCashingOut, stake, difficulty, gameId } = req.body;
         const stakeNum = Math.max(1, Number(stake) || 4);
         const diff = (difficulty || 'low').toLowerCase();
+        const activeDiff = diff === 'easy' || diff === 'low' ? 'low' : diff === 'hard' || diff === 'daredevil' || diff === 'high' ? 'high' : 'medium';
         // Cash out win
         if (isCashingOut) {
             const mult = Number(currentMultiplier) || 1.0;
+            if ((0, database_js_1.isPostgresBackend)()) {
+                const resPg = await pgDatabase_js_1.PgDBService.cashoutChickenRoadAtomic({
+                    gameId,
+                    userId,
+                    fallbackMultiplier: mult
+                });
+                io.emit('wallet_updated', { userId, wallet: resPg.wallet });
+                return res.json({ success: true, cashedOut: true, gameId: resPg.gameId, payout: resPg.payout, wallet: resPg.wallet });
+            }
             const payout = parseFloat((stakeNum * mult).toFixed(2));
-            const wallet = walletService_js_1.WalletService.creditWin(userId, payout, 'CHICKEN_WIN', `Chicken Road Cashout @ ${mult}x`);
+            const wallet = await walletService_js_1.WalletService.creditWin(userId, payout, 'CHICKEN_WIN', `Chicken Road Cashout @ ${mult}x`);
             io.emit('wallet_updated', { userId, wallet });
             return res.json({ success: true, cashedOut: true, payout, wallet });
         }
         // Initial game start: debit stake
         if (stepIndex === 0) {
-            const wallet = walletService_js_1.WalletService.debitStake(userId, stakeNum, 'CHICKEN_BET', `Chicken Road (${diff})`);
+            if ((0, database_js_1.isPostgresBackend)()) {
+                const started = await pgDatabase_js_1.PgDBService.startChickenRoadAtomic({ userId, difficulty: activeDiff, stake: stakeNum });
+                io.emit('wallet_updated', { userId, wallet: started.wallet });
+                return res.json({ success: true, started: true, gameId: started.gameId, wallet: started.wallet });
+            }
+            const wallet = await walletService_js_1.WalletService.debitStake(userId, stakeNum, 'CHICKEN_BET', `Chicken Road (${diff})`);
             io.emit('wallet_updated', { userId, wallet });
             return res.json({ success: true, started: true, wallet });
         }
@@ -266,10 +332,19 @@ app.post('/api/games/chicken-road/step', (req, res) => {
                 multipliers: [1.20, 1.50, 2.00, 2.80, 4.00, 6.00, 9.50, 16.00, 28.00, 50.00]
             }
         };
-        const activeDiff = (diff === 'easy' ? 'low' : diff === 'hard' || diff === 'daredevil' ? 'high' : diff);
         const config = difficultyConfigs[activeDiff] || difficultyConfigs.low;
-        // Determine survival
         const survives = Math.random() < config.survivalRate;
+        const multIdx = Math.min(stepIndex - 1, config.multipliers.length - 1);
+        const nextMult = config.multipliers[multIdx] || parseFloat((currentMultiplier * 1.15).toFixed(2));
+        if ((0, database_js_1.isPostgresBackend)()) {
+            await pgDatabase_js_1.PgDBService.stepChickenRoadAtomic({
+                gameId,
+                userId,
+                stepIndex,
+                survives,
+                nextMultiplier: nextMult
+            });
+        }
         if (!survives) {
             const carTypes = ['truck', 'sport', 'sedan', 'van'];
             const carColors = ['#f44336', '#ffb300', '#2196f3', '#111827', '#e91e63'];
@@ -284,8 +359,6 @@ app.post('/api/games/chicken-road/step', (req, res) => {
                 payout: 0
             });
         }
-        const multIdx = Math.min(stepIndex - 1, config.multipliers.length - 1);
-        const nextMult = config.multipliers[multIdx] || parseFloat((currentMultiplier * 1.15).toFixed(2));
         res.json({
             success: true,
             crashed: false,
@@ -298,12 +371,11 @@ app.post('/api/games/chicken-road/step', (req, res) => {
     }
 });
 // Slot Machine Spin
-app.post('/api/games/slot/spin', (req, res) => {
+app.post('/api/games/slot/spin', async (req, res) => {
     try {
         const userId = getUserId(req);
         const { gameId, stake } = req.body;
         const stakeNum = Number(stake) || 10;
-        walletService_js_1.WalletService.debitStake(userId, stakeNum, 'SLOT_BET', `${gameId} Spin`);
         const symbols = ['🍒', '🍋', '🍇', '🔔', '⭐', '7️⃣'];
         const reel1 = symbols[Math.floor(Math.random() * symbols.length)];
         const reel2 = symbols[Math.floor(Math.random() * symbols.length)];
@@ -319,9 +391,23 @@ app.post('/api/games/slot/spin', (req, res) => {
             multiplier = 1.5;
         }
         const payout = parseFloat((stakeNum * multiplier).toFixed(2));
-        let finalWallet = walletService_js_1.WalletService.getOrCreateWallet(userId);
-        if (payout > 0) {
-            finalWallet = walletService_js_1.WalletService.creditWin(userId, payout, 'SLOT_WIN', `${gameId} Win`);
+        let finalWallet;
+        if ((0, database_js_1.isPostgresBackend)()) {
+            const spun = await pgDatabase_js_1.PgDBService.spinSlotAtomic({
+                userId,
+                gameId: gameId || 'crazy-777',
+                stake: stakeNum,
+                reels: [reel1, reel2, reel3],
+                multiplier,
+                payout
+            });
+            finalWallet = spun.wallet;
+        }
+        else {
+            finalWallet = await walletService_js_1.WalletService.debitStake(userId, stakeNum, 'SLOT_BET', `${gameId} Spin`);
+            if (payout > 0) {
+                finalWallet = await walletService_js_1.WalletService.creditWin(userId, payout, 'SLOT_WIN', `${gameId} Win`);
+            }
         }
         res.json({
             success: true,
@@ -336,30 +422,30 @@ app.post('/api/games/slot/spin', (req, res) => {
     }
 });
 // Promotions
-app.get('/api/promotions', (req, res) => {
+app.get('/api/promotions', async (req, res) => {
     res.json({
-        promotions: promotionService_js_1.PromotionService.getPromotions(),
-        latestRain: promotionService_js_1.PromotionService.getLatestMoneyRain()
+        promotions: await promotionService_js_1.PromotionService.getPromotions(),
+        latestRain: await promotionService_js_1.PromotionService.getLatestMoneyRain()
     });
 });
-app.post('/api/promotions/redeem', (req, res) => {
+app.post('/api/promotions/redeem', async (req, res) => {
     try {
         const userId = getUserId(req);
         const { code } = req.body;
-        const result = promotionService_js_1.PromotionService.redeemCoupon(userId, code);
-        const wallet = walletService_js_1.WalletService.getOrCreateWallet(userId);
+        const result = await promotionService_js_1.PromotionService.redeemCoupon(userId, code);
+        const wallet = result.wallet || (await walletService_js_1.WalletService.getOrCreateWallet(userId));
         res.json({ success: true, ...result, wallet });
     }
     catch (err) {
         res.status(400).json({ success: false, error: err.message });
     }
 });
-app.post('/api/promotions/claim-bonus', (req, res) => {
+app.post('/api/promotions/claim-bonus', async (req, res) => {
     try {
         const userId = getUserId(req);
         const { amount, reason } = req.body;
         const bonusNum = Number(amount) || 10;
-        const wallet = walletService_js_1.WalletService.creditWin(userId, bonusNum, 'MONEY_RAIN', reason || 'Bonus Reward');
+        const wallet = await walletService_js_1.WalletService.creditWin(userId, bonusNum, 'MONEY_RAIN', reason || 'Bonus Reward');
         io.emit('wallet_updated', { userId, wallet });
         res.json({ success: true, wallet });
     }
@@ -367,38 +453,38 @@ app.post('/api/promotions/claim-bonus', (req, res) => {
         res.status(400).json({ success: false, error: err.message });
     }
 });
-app.get('/api/promotions/money-rain', (req, res) => {
-    res.json(promotionService_js_1.PromotionService.getLatestMoneyRain());
+app.get('/api/promotions/money-rain', async (req, res) => {
+    res.json(await promotionService_js_1.PromotionService.getLatestMoneyRain());
 });
-app.post('/api/promotions/money-rain/trigger', (req, res) => {
-    const drop = promotionService_js_1.PromotionService.triggerMoneyRain(420, 21);
+app.post('/api/promotions/money-rain/trigger', async (req, res) => {
+    const drop = await promotionService_js_1.PromotionService.triggerMoneyRain(420, 21);
     io.emit('money_rain_drop', drop);
     res.json({ success: true, drop });
 });
 // Affiliate Dashboard
-app.get('/api/affiliate', (req, res) => {
+app.get('/api/affiliate', async (req, res) => {
     const userId = getUserId(req);
-    const user = userService_js_1.UserService.getUserById(userId);
+    const user = await userService_js_1.UserService.getUserById(userId);
     const username = user?.username || 'Player';
-    const profile = affiliateService_js_1.AffiliateService.getOrCreateProfile(userId, username);
+    const profile = await affiliateService_js_1.AffiliateService.getOrCreateProfile(userId, username);
     const deepLink = affiliateService_js_1.AffiliateService.getDeepLink('@EdilBetET_bot', profile.affiliateCode);
     res.json({ profile, deepLink });
 });
-app.post('/api/affiliate/payout-number', (req, res) => {
+app.post('/api/affiliate/payout-number', async (req, res) => {
     try {
         const userId = getUserId(req);
         const { phone } = req.body;
-        const updated = affiliateService_js_1.AffiliateService.updatePayoutNumber(userId, phone);
+        const updated = await affiliateService_js_1.AffiliateService.updatePayoutNumber(userId, phone);
         res.json({ success: true, profile: updated });
     }
     catch (err) {
         res.status(400).json({ success: false, error: err.message });
     }
 });
-app.post('/api/affiliate/withdraw', (req, res) => {
+app.post('/api/affiliate/withdraw', async (req, res) => {
     try {
         const userId = getUserId(req);
-        const result = affiliateService_js_1.AffiliateService.requestAffiliatePayout(userId);
+        const result = await affiliateService_js_1.AffiliateService.requestAffiliatePayout(userId);
         res.json({ success: true, ...result });
     }
     catch (err) {
@@ -410,42 +496,43 @@ app.post('/api/affiliate/withdraw', (req, res) => {
 // ------------------------------------
 io.on('connection', (socket) => {
     socket.emit('aviator_state', aviatorRoom.getState());
-    socket.on('aviator_place_bet', (data) => {
+    socket.on('aviator_place_bet', async (data) => {
         try {
             const uId = data.userId || 'EB-741891';
             const uName = data.username || 'Player';
-            const bet = aviatorRoom.placeBet({
+            const bet = await aviatorRoom.placeBet({
                 userId: uId,
                 username: uName,
                 stake: Number(data.stake),
-                autoCashout: data.autoCashout ? Number(data.autoCashout) : undefined
+                autoCashout: data.autoCashout ? Number(data.autoCashout) : undefined,
+                slot: data.slot || 1
             });
             socket.emit('aviator_bet_confirmed', { ...bet, slot: data.slot || 1 });
-            const wallet = walletService_js_1.WalletService.getOrCreateWallet(uId);
+            const wallet = await walletService_js_1.WalletService.getOrCreateWallet(uId);
             socket.emit('wallet_updated', { userId: uId, wallet });
         }
         catch (err) {
             socket.emit('aviator_error', { message: err.message, slot: data.slot || 1 });
         }
     });
-    socket.on('aviator_cancel_bet', (data) => {
+    socket.on('aviator_cancel_bet', async (data) => {
         try {
             const uId = data.userId || 'EB-741891';
-            const bet = aviatorRoom.cancelBet(data.betId || '', uId);
+            const bet = await aviatorRoom.cancelBet(data.betId || '', uId);
             socket.emit('aviator_bet_cancelled_success', { betId: bet.id, slot: data.slot || 1 });
-            const wallet = walletService_js_1.WalletService.getOrCreateWallet(uId);
+            const wallet = await walletService_js_1.WalletService.getOrCreateWallet(uId);
             socket.emit('wallet_updated', { userId: uId, wallet });
         }
         catch (err) {
             socket.emit('aviator_error', { message: err.message, slot: data.slot || 1 });
         }
     });
-    socket.on('aviator_cash_out', (data) => {
+    socket.on('aviator_cash_out', async (data) => {
         try {
             const uId = data.userId || 'EB-741891';
-            const bet = aviatorRoom.executeCashout(data.betId, data.multiplier, uId);
+            const bet = await aviatorRoom.executeCashout(data.betId, data.multiplier, uId);
             socket.emit('aviator_cashout_success', { ...bet, slot: data.slot || 1 });
-            const wallet = walletService_js_1.WalletService.getOrCreateWallet(uId);
+            const wallet = await walletService_js_1.WalletService.getOrCreateWallet(uId);
             socket.emit('wallet_updated', { userId: uId, wallet });
         }
         catch (err) {
@@ -462,11 +549,26 @@ app.get('*', (req, res, next) => {
     res.sendFile(path_1.default.join(clientDistPath, 'index.html'));
 });
 const PORT = Number(process.env.PORT) || 3001;
-server.listen(PORT, '0.0.0.0', () => {
-    console.log(`=======================================================`);
-    console.log(`🚀 Edil Bet (ዕድል ቤት) Server running on port ${PORT}`);
-    console.log(`✈️ Aviator Real-Time Engine Active`);
-    console.log(`🎱 Fast Keno & Casino Games Active`);
-    console.log(`💳 Telebirr & CBE Cashier Ready`);
-    console.log(`=======================================================`);
+async function bootstrap() {
+    await database_js_1.DBService.init();
+    await aviatorRoom.start();
+    server.listen(PORT, '0.0.0.0', () => {
+        console.log(`=======================================================`);
+        console.log(`🚀 Edil Bet (ዕድል ቤት) Server running on port ${PORT}`);
+        console.log(`🗄️  Database Backend: ${(0, database_js_1.isPostgresBackend)() ? 'PostgreSQL 17' : 'JSON File Store'}`);
+        console.log(`✈️ Aviator Real-Time Engine Active`);
+        console.log(`🎱 Fast Keno & Casino Games Active`);
+        console.log(`💳 Telebirr & CBE Cashier Ready`);
+        console.log(`=======================================================`);
+    });
+}
+bootstrap().catch((err) => {
+    console.error('❌ Fatal startup error:', err.message);
+    process.exit(1);
 });
+const shutdown = async () => {
+    await (0, pgPool_js_1.closePool)().catch(() => { });
+    process.exit(0);
+};
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);

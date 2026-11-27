@@ -3,13 +3,18 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.UserService = void 0;
 const walletService_js_1 = require("./walletService.js");
 const database_js_1 = require("../db/database.js");
+const pgDatabase_js_1 = require("../db/pgDatabase.js");
+const jsonDatabase_js_1 = require("../db/jsonDatabase.js");
 class UserService {
-    static getOrCreateUser(params) {
-        let user = database_js_1.DBService.getUserByTelegramId(params.telegramId);
+    static async getOrCreateUser(params) {
+        if ((0, database_js_1.isPostgresBackend)()) {
+            return pgDatabase_js_1.PgDBService.getOrCreateUser(params);
+        }
+        let user = await jsonDatabase_js_1.JsonDBService.getUserByTelegramId(params.telegramId);
         let isNew = false;
         if (!user) {
             isNew = true;
-            const count = database_js_1.DBService.countUsers();
+            const count = await jsonDatabase_js_1.JsonDBService.countUsers();
             const id = `EB-${741891 + count}`;
             user = {
                 id,
@@ -19,9 +24,9 @@ class UserService {
                 language: 'am',
                 role: params.telegramId === 8148611275 ? 'admin' : 'user',
                 referredBy: params.referredBy,
-                createdAt: new Date().toISOString()
+                createdAt: new Date().toISOString(),
             };
-            database_js_1.DBService.saveUser(user);
+            await jsonDatabase_js_1.JsonDBService.saveUser(user);
         }
         else {
             let updated = false;
@@ -34,23 +39,22 @@ class UserService {
                 updated = true;
             }
             if (updated) {
-                database_js_1.DBService.saveUser(user);
+                await jsonDatabase_js_1.JsonDBService.saveUser(user);
             }
         }
-        const wallet = walletService_js_1.WalletService.getOrCreateWallet(user.id);
+        const wallet = await walletService_js_1.WalletService.getOrCreateWallet(user.id);
         return { user, wallet, isNew };
     }
-    static updateUserPhone(telegramId, phoneNumber) {
-        database_js_1.DBService.updateUserPhone(telegramId, phoneNumber);
-        const user = database_js_1.DBService.getUserByTelegramId(telegramId);
+    static async updateUserPhone(telegramId, phoneNumber) {
+        const user = await database_js_1.DBService.updateUserPhone(telegramId, phoneNumber);
         return user || undefined;
     }
-    static getUserById(id) {
-        const user = database_js_1.DBService.getUserById(id);
+    static async getUserById(id) {
+        const user = await database_js_1.DBService.getUserById(id);
         return user || undefined;
     }
-    static getUserByTelegramId(telegramId) {
-        const user = database_js_1.DBService.getUserByTelegramId(telegramId);
+    static async getUserByTelegramId(telegramId) {
+        const user = await database_js_1.DBService.getUserByTelegramId(telegramId);
         return user || undefined;
     }
 }

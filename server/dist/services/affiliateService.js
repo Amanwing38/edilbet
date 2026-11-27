@@ -1,9 +1,14 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.AffiliateService = void 0;
+const database_js_1 = require("../db/database.js");
+const pgDatabase_js_1 = require("../db/pgDatabase.js");
 class AffiliateService {
     static profiles = new Map();
-    static getOrCreateProfile(userId, username) {
+    static async getOrCreateProfile(userId, username) {
+        if ((0, database_js_1.isPostgresBackend)()) {
+            return pgDatabase_js_1.PgDBService.getOrCreateAffiliateProfile(userId);
+        }
         let profile = this.profiles.get(userId);
         if (!profile) {
             const affiliateCode = `AFF-${Math.floor(100000 + Math.random() * 900000)}`;
@@ -22,12 +27,12 @@ class AffiliateService {
                 referredPlayers: [
                     {
                         userId: 'user-driveaddis',
-                        username: 'DriveAddis',
+                        username: username || 'DriveAddis',
                         joinedAt: new Date().toLocaleDateString('en-US'),
                         totalDeposited: 1500,
-                        activeThisWeek: true
-                    }
-                ]
+                        activeThisWeek: true,
+                    },
+                ],
             };
             this.profiles.set(userId, profile);
         }
@@ -37,7 +42,10 @@ class AffiliateService {
         const cleanBot = botUsername.replace('@', '');
         return `https://t.me/${cleanBot}?startapp=ref_${affiliateCode}`;
     }
-    static updatePayoutNumber(userId, phoneNumber) {
+    static async updatePayoutNumber(userId, phoneNumber) {
+        if ((0, database_js_1.isPostgresBackend)()) {
+            return pgDatabase_js_1.PgDBService.updateAffiliatePayoutNumber(userId, phoneNumber);
+        }
         const profile = this.profiles.get(userId);
         if (!profile) {
             throw new Error('Affiliate profile not found.');
@@ -45,7 +53,10 @@ class AffiliateService {
         profile.telebirrPayoutNumber = phoneNumber.trim();
         return profile;
     }
-    static requestAffiliatePayout(userId) {
+    static async requestAffiliatePayout(userId) {
+        if ((0, database_js_1.isPostgresBackend)()) {
+            return pgDatabase_js_1.PgDBService.requestAffiliatePayout(userId);
+        }
         const profile = this.profiles.get(userId);
         if (!profile) {
             throw new Error('Affiliate profile not found.');
@@ -60,7 +71,7 @@ class AffiliateService {
         profile.availableBalance = 0;
         return {
             amount,
-            message: `Affiliate payout request of ${amount} ETB successfully submitted for Telebirr number ${profile.telebirrPayoutNumber}.`
+            message: `Affiliate payout request of ${amount} ETB successfully submitted for Telebirr number ${profile.telebirrPayoutNumber}.`,
         };
     }
 }

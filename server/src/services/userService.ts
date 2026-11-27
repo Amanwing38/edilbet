@@ -1,20 +1,27 @@
 import { User, Wallet } from '../types.js';
 import { WalletService } from './walletService.js';
-import { DBService } from '../db/database.js';
+import { DBService, isPostgresBackend } from '../db/database.js';
+import { PgDBService } from '../db/pgDatabase.js';
+import { JsonDBService } from '../db/jsonDatabase.js';
 
 export class UserService {
-  static getOrCreateUser(params: {
+  static async getOrCreateUser(params: {
     telegramId: number;
     username?: string;
     firstName?: string;
     referredBy?: string;
-  }): { user: User; wallet: Wallet; isNew: boolean } {
-    let user = DBService.getUserByTelegramId(params.telegramId);
+    authSource?: 'TELEGRAM_BOT' | 'TELEGRAM_MINIAPP' | 'ADMIN_API';
+  }): Promise<{ user: User; wallet: Wallet; isNew: boolean }> {
+    if (isPostgresBackend()) {
+      return PgDBService.getOrCreateUser(params);
+    }
+
+    let user = await JsonDBService.getUserByTelegramId(params.telegramId);
     let isNew = false;
 
     if (!user) {
       isNew = true;
-      const count = DBService.countUsers();
+      const count = await JsonDBService.countUsers();
       const id = `EB-${741891 + count}`;
       user = {
         id,
@@ -24,9 +31,9 @@ export class UserService {
         language: 'am',
         role: params.telegramId === 8148611275 ? 'admin' : 'user',
         referredBy: params.referredBy,
-        createdAt: new Date().toISOString()
+        createdAt: new Date().toISOString(),
       };
-      DBService.saveUser(user);
+      await JsonDBService.saveUser(user);
     } else {
       let updated = false;
       if (params.username && params.username !== user.username) {
@@ -38,27 +45,26 @@ export class UserService {
         updated = true;
       }
       if (updated) {
-        DBService.saveUser(user);
+        await JsonDBService.saveUser(user);
       }
     }
 
-    const wallet = WalletService.getOrCreateWallet(user.id);
+    const wallet = await WalletService.getOrCreateWallet(user.id);
     return { user, wallet, isNew };
   }
 
-  static updateUserPhone(telegramId: number, phoneNumber: string): User | undefined {
-    DBService.updateUserPhone(telegramId, phoneNumber);
-    const user = DBService.getUserByTelegramId(telegramId);
+  static async updateUserPhone(telegramId: number, phoneNumber: string): Promise<User | undefined> {
+    const user = await DBService.updateUserPhone(telegramId, phoneNumber);
     return user || undefined;
   }
 
-  static getUserById(id: string): User | undefined {
-    const user = DBService.getUserById(id);
+  static async getUserById(id: string): Promise<User | undefined> {
+    const user = await DBService.getUserById(id);
     return user || undefined;
   }
 
-  static getUserByTelegramId(telegramId: number): User | undefined {
-    const user = DBService.getUserByTelegramId(telegramId);
+  static async getUserByTelegramId(telegramId: number): Promise<User | undefined> {
+    const user = await DBService.getUserByTelegramId(telegramId);
     return user || undefined;
   }
 }

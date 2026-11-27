@@ -32,6 +32,8 @@ ENV PORT=10000
 COPY package.json ./
 COPY --from=builder /app/client/dist ./client/dist
 COPY --from=builder /app/server/dist ./server/dist
+COPY --from=builder /app/server/src/db/schema.sql ./server/dist/db/schema.sql
+COPY --from=builder /app/server/src/db/schema.sql ./server/src/db/schema.sql
 COPY --from=builder /app/server/package.json ./server/package.json
 
 RUN cd server && npm install --omit=dev

@@ -1,215 +1,99 @@
-import path from 'path';
-import fs from 'fs';
 import { User, Wallet, Transaction } from '../types.js';
+import { JsonDBService } from './jsonDatabase.js';
+import { PgDBService } from './pgDatabase.js';
+import { DbHealthResult, validatePgConfig } from './pgPool.js';
 
-interface DatabaseSchema {
-  users: Record<string, User>;
-  usersByTelegramId: Record<number, string>; // telegramId -> userId
-  wallets: Record<string, Wallet>;
-  transactions: Record<string, Transaction>;
+export function isPostgresBackend(): boolean {
+  return (process.env.DB_BACKEND || 'json').toLowerCase() === 'postgres';
 }
-
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-}
-
-const DB_FILE = path.join(DATA_DIR, 'edilbet_db.json');
-const TMP_FILE = path.join(DATA_DIR, 'edilbet_db.json.tmp');
 
 export class DBService {
-  private static users: Map<string, User> = new Map();
-  private static usersByTelegramId: Map<number, string> = new Map();
-  private static wallets: Map<string, Wallet> = new Map();
-  private static transactions: Map<string, Transaction> = new Map();
-  private static isInitialized = false;
-
-  static init(): void {
-    if (this.isInitialized) return;
-
-    console.log(`📦 Loading persistent database from: ${DB_FILE}`);
-    if (fs.existsSync(DB_FILE)) {
-      try {
-        const raw = fs.readFileSync(DB_FILE, 'utf-8');
-        const data: DatabaseSchema = JSON.parse(raw);
-
-        if (data.users) {
-          for (const [id, user] of Object.entries(data.users)) {
-            this.users.set(id, user);
-            if (user.telegramId) {
-              this.usersByTelegramId.set(user.telegramId, id);
-            }
-          }
-        }
-
-        if (data.wallets) {
-          for (const [id, wallet] of Object.entries(data.wallets)) {
-            this.wallets.set(id, wallet);
-          }
-        }
-
-        if (data.transactions) {
-          for (const [id, tx] of Object.entries(data.transactions)) {
-            this.transactions.set(id, tx);
-          }
-        }
-
-        console.log(`✅ Loaded ${this.users.size} users, ${this.wallets.size} wallets, and ${this.transactions.size} transactions from persistent database.`);
-      } catch (err: any) {
-        console.error('⚠️ Could not parse existing database file. Starting fresh:', err.message);
-      }
+  static async init(): Promise<void> {
+    if (isPostgresBackend()) {
+      validatePgConfig();
+      await PgDBService.init();
     } else {
-      console.log('🌱 No existing database found. Creating new persistent database store.');
-      this.persist();
-    }
-
-    this.isInitialized = true;
-  }
-
-  /**
-   * Atomic persistence to disk (Write to temp file then atomic rename)
-   */
-  private static persist(): void {
-    try {
-      const dump: DatabaseSchema = {
-        users: Object.fromEntries(this.users),
-        usersByTelegramId: Object.fromEntries(this.usersByTelegramId),
-        wallets: Object.fromEntries(this.wallets),
-        transactions: Object.fromEntries(this.transactions)
-      };
-
-      const jsonStr = JSON.stringify(dump, null, 2);
-      fs.writeFileSync(TMP_FILE, jsonStr, 'utf-8');
-      fs.renameSync(TMP_FILE, DB_FILE);
-    } catch (err: any) {
-      console.error('⚠️ Database persist error:', err.message);
+      JsonDBService.init();
     }
   }
 
-  // -------------------------------------------------------------
-  // USER OPERATIONS
-  // -------------------------------------------------------------
-  static getUserByTelegramId(telegramId: number): User | null {
-    this.init();
-    const userId = this.usersByTelegramId.get(telegramId);
-    if (!userId) return null;
-    return this.users.get(userId) || null;
-  }
-
-  static getUserById(id: string): User | null {
-    this.init();
-    return this.users.get(id) || null;
-  }
-
-  static saveUser(user: User): void {
-    this.init();
-    this.users.set(user.id, user);
-    if (user.telegramId) {
-      this.usersByTelegramId.set(user.telegramId, user.id);
+  static async checkHealth(): Promise<DbHealthResult> {
+    if (isPostgresBackend()) {
+      return PgDBService.checkHealth();
     }
-    this.persist();
+    return JsonDBService.checkHealth();
   }
 
-  static updateUserPhone(telegramId: number, phone: string): void {
-    this.init();
-    const userId = this.usersByTelegramId.get(telegramId);
-    if (userId) {
-      const user = this.users.get(userId);
-      if (user) {
-        user.phoneNumber = phone;
-        this.persist();
-      }
+  static async getUserByTelegramId(telegramId: number): Promise<User | null> {
+    if (isPostgresBackend()) return PgDBService.getUserByTelegramId(telegramId);
+    return JsonDBService.getUserByTelegramId(telegramId);
+  }
+
+  static async getUserById(id: string): Promise<User | null> {
+    if (isPostgresBackend()) return PgDBService.getUserById(id);
+    return JsonDBService.getUserById(id);
+  }
+
+  static async saveUser(user: User): Promise<void> {
+    if (isPostgresBackend()) {
+      // PgDBService uses getOrCreateUser / updateUserPhone
+      return;
     }
+    return JsonDBService.saveUser(user);
   }
 
-  static countUsers(): number {
-    this.init();
-    return this.users.size;
+  static async updateUserPhone(telegramId: number, phone: string): Promise<User | null> {
+    if (isPostgresBackend()) return PgDBService.updateUserPhone(telegramId, phone);
+    return JsonDBService.updateUserPhone(telegramId, phone);
   }
 
-  // -------------------------------------------------------------
-  // WALLET OPERATIONS
-  // -------------------------------------------------------------
-  static getWallet(userId: string): Wallet | null {
-    this.init();
-    const w = this.wallets.get(userId);
-    if (!w) return null;
-    return { ...w };
+  static async countUsers(): Promise<number> {
+    if (isPostgresBackend()) return PgDBService.countUsers();
+    return JsonDBService.countUsers();
   }
 
-  static saveWallet(wallet: Wallet): void {
-    this.init();
-    this.wallets.set(wallet.userId, { ...wallet });
-    this.persist();
+  static async getWallet(userId: string): Promise<Wallet | null> {
+    if (isPostgresBackend()) return PgDBService.getOrCreateWallet(userId);
+    return JsonDBService.getWallet(userId);
   }
 
-  // -------------------------------------------------------------
-  // TRANSACTION OPERATIONS
-  // -------------------------------------------------------------
-  static saveTransaction(tx: Transaction): void {
-    this.init();
-    this.transactions.set(tx.id, { ...tx });
-    this.persist();
+  static async saveWallet(wallet: Wallet): Promise<void> {
+    if (isPostgresBackend()) return;
+    return JsonDBService.saveWallet(wallet);
   }
 
-  static getTransactionById(id: string): Transaction | null {
-    this.init();
-    const tx = this.transactions.get(id);
-    return tx ? { ...tx } : null;
+  static async saveTransaction(tx: Transaction): Promise<void> {
+    if (isPostgresBackend()) return;
+    return JsonDBService.saveTransaction(tx);
   }
 
-  static getTransactionByReference(code: string): Transaction | null {
-    this.init();
-    const trimmed = code.trim().toUpperCase();
-    for (const tx of this.transactions.values()) {
-      if (tx.referenceCode && tx.referenceCode.trim().toUpperCase() === trimmed) {
-        return { ...tx };
-      }
-    }
-    return null;
+  static async getTransactionById(id: string): Promise<Transaction | null> {
+    if (isPostgresBackend()) return null;
+    return JsonDBService.getTransactionById(id);
   }
 
-  static getUserTransactions(userId: string): Transaction[] {
-    this.init();
-    return Array.from(this.transactions.values())
-      .filter((t) => t.userId === userId)
-      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  static async getTransactionByReference(code: string): Promise<Transaction | null> {
+    if (isPostgresBackend()) return null;
+    return JsonDBService.getTransactionByReference(code);
   }
 
-  static getPendingDeposits(): Transaction[] {
-    this.init();
-    return Array.from(this.transactions.values())
-      .filter((t) => t.type === 'DEPOSIT' && t.status === 'PENDING')
-      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  static async getUserTransactions(userId: string): Promise<Transaction[]> {
+    if (isPostgresBackend()) return PgDBService.getUserTransactions(userId);
+    return JsonDBService.getUserTransactions(userId);
   }
 
-  static getPendingWithdrawals(): Transaction[] {
-    this.init();
-    return Array.from(this.transactions.values())
-      .filter((t) => t.type === 'WITHDRAWAL' && t.status === 'PENDING')
-      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  static async getPendingDeposits(): Promise<Transaction[]> {
+    if (isPostgresBackend()) return PgDBService.getPendingDeposits();
+    return JsonDBService.getPendingDeposits();
   }
 
-  static getPlatformStats() {
-    this.init();
-    let totalDeposited = 0;
-    let totalWithdrawn = 0;
-    let totalBalance = 0;
+  static async getPendingWithdrawals(): Promise<Transaction[]> {
+    if (isPostgresBackend()) return PgDBService.getPendingWithdrawals();
+    return JsonDBService.getPendingWithdrawals();
+  }
 
-    for (const w of this.wallets.values()) {
-      totalDeposited += w.totalDeposited || 0;
-      totalWithdrawn += w.totalWithdrawn || 0;
-      totalBalance += w.availableBalance || 0;
-    }
-
-    return {
-      totalUsers: this.users.size,
-      totalWallets: this.wallets.size,
-      totalDeposited: parseFloat(totalDeposited.toFixed(2)),
-      totalWithdrawn: parseFloat(totalWithdrawn.toFixed(2)),
-      totalBalance: parseFloat(totalBalance.toFixed(2)),
-      totalTransactions: this.transactions.size,
-      recentUsers: Array.from(this.users.values()).slice(-10).reverse()
-    };
+  static async getPlatformStats() {
+    if (isPostgresBackend()) return PgDBService.getPlatformStats();
+    return JsonDBService.getPlatformStats();
   }
 }
